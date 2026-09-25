@@ -794,10 +794,24 @@ class SpeculativeConfig:
             return hf_config
         initial_architecture = hf_config.architectures[0]
         if (
-            initial_architecture == "DSparkDraftModel"
+            initial_architecture in ("DSparkDraftModel", "Lfm2DSparkDraftModel")
             and hf_config.model_type == "qwen3"
         ):
             # Qwen3 DSpark drafts reuse the DeepSeek-V4 DSpark architecture name.
+            # LFM2 DSpark drafters (SGLang #31041) are Qwen3-style GQA stacks
+            # with interleaved RoPE, declared as rope_is_neox_style.
+            rope_is_neox = getattr(hf_config, "rope_is_neox_style", None)
+            if rope_is_neox is not None:
+                hf_config.is_neox_style = bool(rope_is_neox)
+            if (
+                initial_architecture == "Lfm2DSparkDraftModel"
+                and getattr(hf_config, "confidence_head_with_markov", None) is None
+            ):
+                # LFM2 checkpoints omit the flag; their confidence head reads
+                # the Markov embedding (SGLang's markov_rank > 0).
+                hf_config.confidence_head_with_markov = (
+                    getattr(hf_config, "markov_rank", 0) > 0
+                )
             hf_config.update({"architectures": ["Qwen3DSparkModel"]})
             return hf_config
         if initial_architecture == "DFlash2DraftModel" and getattr(
