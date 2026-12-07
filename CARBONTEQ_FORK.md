@@ -1,5 +1,164 @@
 # CarbonTeq vLLM fork
 
+Status: release candidate in progress for Posttrain 0.5.0 (local commits,
+not yet published).
+
+The fork carries CarbonTeq's batch-invariance work for SM120 and Qwen3.5 GDN
+models, host-side LoRA kernel metadata, session-aware prefix eviction, LFM2
+DSpark speculative decoding and an optional SM120 paged-attention backend.
+Uno speculative decoding is not carried on this base (Posttrain decision D9):
+vLLM v0.35 removed Model Runner V1, which Uno was built on.
+
+## Upstream base
+
+- Repository: `https://github.com/vllm-project/vllm`
+- Base: tag `v0.35.0rc2`, commit `c16520179720fa8b49a6c0af2333fee21c33bafc`
+- Expected origin: `git@github.com:carbonteq-ai/vllm.git`
+- Candidate branch: `codex/carbonteq-v0.35-candidate`
+- Published CarbonTeq commit: none yet. Publish before any Posttrain pin.
+- Previous release: `carbonteq-v0.29.1.dev4` (`f09e4479`, upstream base
+  `44dd18fe`), recorded under "Previous release" below.
+- The base requires torch 2.14.
+
+## Maintained delta
+
+Batch invariance (`VLLM_BATCH_INVARIANT=1`):
+
+- A model-independent SM120 invariant-matmul rule (`_SM120_GENERIC_RULE`):
+  BLOCK_K is fixed per shape, so the reduction order never follows row count.
+  It serves every shape upstream's measured SM120 table (#57456) misses.
+  That table superseded the fork's own K2-Horizon entries. The fp32 LM head
+  uses the same invariant kernel, and fp32 GEMMs with at most 64 rows use a
+  16-row tile with an unchanged BLOCK_K.
+- Short-conv and Qwen3.5 GDN layers:
+  - the Triton GDN prefill;
+  - one decode kernel for pure and mixed steps (ReplaySSM when it is enabled,
+    otherwise the packed decode kernel);
+  - one row per program in the gated RMSNorm;
+  - prefill chunks ending on 64-token boundaries;
+  - every prefill using the unfused conv path, because v0.35's fused
+    `gdn_prefill_conv` runs only in pure-prefill steps and rounds differently
+    from the mixed-step path.
+
+  Other GDN families, including Olmo hybrid GDN, which now derives from the
+  Qwen layer, refuse invariant mode until validated.
+- Invariant CUDA RMSNorm.
+- Batch-invariant split-KV in the Triton unified attention kernel. KV is cut
+  into fixed segments at absolute positions (128 tokens, growing only with
+  `max_model_len`), and both kernels fold them in order, so the 2D and
+  split-KV kernels return identical bits.
+  - Fixed segments run split-KV only for single-token queries, never use the
+    sliding-window segment layout, and keep the SM120 16/64 segment switch
+    off.
+  - The sliding-window V mask is applied during the V load, which lets
+    head-512 windowed layers fit SM120 shared memory.
+
+Runtime:
+
+- LoRA kernel metadata (`prepare_tensors`) is built from host indices with
+  numpy, which removes a GPU sync per step. The host path copies the token
+  mapping before its no-LoRA exit, as upstream #66486 requires.
+- Session-aware prefix-cache eviction:
+  - `AsyncLLM`/`LLMEngine.release_session` and `POST /v1/sessions/release`
+    move a finished session's cached blocks to the front of the free queue.
+  - Blocks another live session still holds are left in place.
+- LFM2 DSpark speculative decoding:
+  - LFM2/LFM2-MoE expose EAGLE-3 auxiliary hidden states.
+  - `Lfm2DSparkDraftModel` maps to `Qwen3DSparkModel` in
+    `SpeculativeConfig.hf_config_override`, with interleaved RoPE and a
+    Markov-fed confidence head.
+- Optional `SM120_FA4` attention backend:
+  - The kernel ships in the `sm120-paged-attention` package (the `sm120`
+    extra), at 0.1.1, commit `001378ec`, which accepts nvidia-cutlass-dsl 4.8.
+  - That commit is not yet published.
+- Version from CarbonTeq tags.
+
+Superseded on this base and not carried:
+
+- Multi-turn prefix reuse for hybrid models (`28705a52`), replaced by upstream
+  #67053.
+- DFlash/DSpark trailing prefix-cache block (`263363e4`). Upstream #54163
+  fixed it, and #66234 then removed EAGLE block dropping entirely.
+- The fork's K2-Horizon SM120 matmul table, replaced by upstream #57456.
+- Uno (dropped with Model Runner V1).
+
+## Compatibility constraints
+
+- Under batch invariance, models with GDN layers end partial prefill chunks on
+  64-token boundaries (at most 63 tokens of step budget). Prefix caching with
+  GDN is not yet validated under invariance, and the fork warns at startup.
+- Batch-invariant split-KV scratch grows with `max_model_len`: one segment
+  slot per 128 tokens, rounded up to a power of two.
+- `SM120_FA4` needs `sm120-paged-attention` and does not support sinks, ALiBi,
+  soft cap, FP8 KV or DCP/PCP.
+- `CacheConfig.mamba_cache_mode` no longer exists (upstream #63830).
+- Offline jobs set `USE_HUB_KERNELS=0`. transformers 5.25 enables Hugging Face
+  hub kernels by default.
+
+## Regression tests
+
+Run from the fork root in a vLLM development environment (CPU tests
+included):
+
+```bash
+pytest -q \
+  tests/v1/determinism/test_matmul_batch_invariant.py \
+  tests/v1/determinism/test_attention_batch_invariant_segments.py \
+  tests/v1/determinism/test_rms_norm_batch_invariant.py \
+  tests/v1/determinism/test_rms_norm_cuda_batch_invariant.py \
+  tests/v1/core/test_batch_invariant_prefill_split.py \
+  tests/v1/core/test_kv_session_release.py \
+  tests/v1/spec_decode/test_lfm2_dspark.py \
+  tests/v1/attention/test_sm120_fa4.py
+pytest -q --noconftest tests/lora/test_lora_metadata_host.py
+pytest -q tests/kernels/attention/test_triton_unified_attention.py -k "not use_td"
+python tools/carbonteq/gdn_mixed_step_invariance.py      # prints EQUAL
+python tools/carbonteq/batch_invariance_smoke.py TRITON_ATTN
+python tools/carbonteq/batch_invariance_smoke.py AUTO
+```
+
+Results on an RTX 3070 Ti (SM86, 8 GB), 2026-12-07:
+
+- The focused suites pass: matmul, RMSNorm and LoRA tests 524 passed and 14
+  skipped; split-KV segments 34; session, DSpark and FA4 policy tests 16.
+- The Triton attention kernel suite passes the 450 tests that fit the card.
+  The other 1,206 fail on the card itself, not in the port:
+  - 905 use FP8 types SM86 cannot compile;
+  - 301 run out of memory on 32k-block caches.
+- Batch-invariance smoke on Qwen3.5-0.8B: 8 prompts, run alone, batched and
+  batched with prefix hits. Logprobs are bit-exact on `TRITON_ATTN` and on
+  the default backend, with CUDA graphs, prefix caching and async scheduling
+  on.
+- Qwen2.5-0.5B is bit-exact as well.
+
+SM120 qualification is still open:
+
+- the RTX PRO 6000 suites;
+- `sm120-paged-attention` GPU tests with cutlass-dsl 4.8;
+- invariant throughput against the dev4 figures.
+
+## Rebase procedure
+
+1. Pick an immutable upstream tag (or record why a commit is used).
+2. Replay this delta with `git cherry-pick -x`, and record which changes
+   upstream supersedes.
+3. Run the regression tests above. Then repeat SM120 qualification on the RTX
+   PRO 6000 and the Qwen3.5 batch-invariance smoke at c1-c32.
+4. Push the fork commit and tag before advancing any Posttrain pin or
+   lockfile.
+
+## Stable-promotion gates
+
+- Publish the branch and tag; publish `sm120-paged-attention` 0.1.1.
+- SM120 qualification (see above).
+- Posttrain image build and a Qwen3.5 rollout smoke with the TRL fork
+  candidate.
+
+## Previous release (carbonteq-v0.29.1.dev4)
+
+The record below describes the dev4 release on upstream `44dd18fe`. It is
+kept for history; its Uno sections do not apply to this base.
+
 Status: published development release.
 
 This branch carries CarbonTeq's native Uno Psi-Spec integration and optional
@@ -8,7 +167,7 @@ qualified inference and native-LoRA Uno profiles described below. Full-weight
 and QLoRA Uno updates remain unsupported and must fail during Posttrain job
 compilation.
 
-## Upstream base
+### Upstream base
 
 - Repository: `https://github.com/vllm-project/vllm`
 - Commit: `44dd18fe0bb0f13157f97a5aa029b6604468fca6`
@@ -18,7 +177,7 @@ compilation.
 - Published CarbonTeq functional commit:
   `e1b009d3d43fa631524968241390155590f90d0a`
 
-## Maintained delta
+### Maintained delta
 
 - `SpeculativeConfig(method="uno")` with a separately pinned adapter identity,
   noise policy, and vocabulary bound.
@@ -86,7 +245,7 @@ compilation.
   nine sequences, 2.31x at concurrency 1 and 2.11x at 32; without invariance
   2.10x and 1.27x; 2.24-2.34 of nine draft tokens accepted per step.
 
-## Compatibility constraints
+### Compatibility constraints
 
 - Tensor parallel size 1 and pipeline parallel size 1.
 - Full-weight targets require at least two LoRA slots for fixed Uno plus startup
@@ -104,7 +263,7 @@ compilation.
 - Uno has no benchmark-only deterministic-noise or CUDA-graph switches. The
   production path uses stochastic uniform noise and an eager proposer.
 
-## Regression tests
+### Regression tests
 
 Run from the fork root in a complete vLLM development environment:
 
@@ -169,7 +328,7 @@ environment switches. With released `sm120-paged-attention` 0.1.0 it reached
 435.78 output tok/s on the matched warm c4 5K-prompt/1K-output control, with
 zero preemptions.
 
-## Rebase procedure
+### Rebase procedure
 
 1. Rebase this branch onto an explicitly selected immutable upstream commit.
 2. Resolve speculative-config and GPU-runner seams without weakening the
@@ -179,13 +338,13 @@ zero preemptions.
    optimizer-update qualification on the RTX PRO.
 5. Push the fork commit before advancing any Posttrain pin or lockfile.
 
-## Qualified release boundary
+### Qualified release boundary
 
 - Native inference and native rank-8 policy-LoRA refresh are qualified.
 - Full-weight Uno refresh is not qualified and is not part of this release.
 - QLoRA Uno refresh is not qualified and is not part of this release.
 
-## Stable-promotion gates
+### Stable-promotion gates
 
 - Distributional equivalence against ordinary vLLM.
 - Abort/drain and mixed-batch churn.
