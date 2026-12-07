@@ -890,7 +890,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if (
             envs.VLLM_BATCH_INVARIANT
             and vllm_config.cache_config.enable_prefix_caching
-            and vllm_config.cache_config.mamba_cache_mode != "none"
         ):
             # The scheduler ends partial prefill chunks on FLA_CHUNK_SIZE
             # boundaries, which keeps chunked prefill bit-exact. A prefix-cache
