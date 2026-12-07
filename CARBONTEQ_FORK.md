@@ -24,9 +24,16 @@ vLLM v0.35 removed Model Runner V1, which Uno was built on.
 
 Batch invariance (`VLLM_BATCH_INVARIANT=1`):
 
-- A model-independent SM120 invariant-matmul rule (`_SM120_GENERIC_RULE`):
-  BLOCK_K is fixed per shape, so the reduction order never follows row count.
-  It serves every shape upstream's measured SM120 table (#57456) misses.
+- A model-independent hybrid SM120 invariant matmul (`_SM120_HYBRID_RULE`):
+  per (N, M) cell, a Triton tile for decode-sized M and cuBLASLt once M x N
+  passes about 512k. On SM120 every non-split-K kernel returns the same bits
+  (139 Triton tiles and cuBLASLt under the invariant workspace limits matched
+  on 94 shapes from 21 models, M 2-8192, with and without bias), so the kernel
+  may change with M; M=1 always stays on Triton (cuBLAS GEMV differs). Fitted
+  on an RTX PRO 6000 sweep; leave-one-model-out it runs GEMMs 1.16x faster
+  than the previous fixed-BLOCK_K rule. It serves every shape upstream's
+  measured SM120 table (#57456) misses, and table shapes take cuBLAS where
+  the rule picks it.
   That table superseded the fork's own K2-Horizon entries. The fp32 LM head
   uses the same invariant kernel, and fp32 GEMMs with at most 64 rows use a
   16-row tile with an unchanged BLOCK_K.
@@ -166,8 +173,9 @@ Results on the RTX PRO 6000 (SM120), 2026-12-07:
   logprobs) on `TRITON_ATTN` and `SM120_FA4`. Before the draft-verification
   fix, DFlash batched runs differed in 24/24.
 - Rollout throughput (96 real requests, DFlash 7, r16 LoRA served at rank 64,
-  batch invariance on): `SM120_FA4` 2,445 tokens/s, `TRITON_ATTN` 2,398,
-  FlashAttention 2 2,277. Routing all verify steps through the unfused Triton
+  batch invariance on): `SM120_FA4` 2,621 tokens/s and `TRITON_ATTN` 2,514
+  with the hybrid matmul (2,445 and 2,398 before it); FlashAttention 2 2,277
+  before it. Non-invariant default: 2,560. Routing all verify steps through the unfused Triton
   GDN path instead would give 2,408 on `SM120_FA4`.
 
 ## Rebase procedure
