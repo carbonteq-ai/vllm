@@ -43,6 +43,9 @@ Batch invariance (`VLLM_BATCH_INVARIANT=1`):
   Other GDN families, including Olmo hybrid GDN, which now derives from the
   Qwen layer, refuse invariant mode until validated.
 - Invariant CUDA RMSNorm.
+- Qwen3.5's Gemma RMSNorm (`Qwen3_5RMSNorm`, NVIDIA model) uses vLLM's native
+  Gemma numerics instead of FlashInfer's kernels, which change a row's bits
+  with the launch's row count.
 - Batch-invariant split-KV in the Triton unified attention kernel. KV is cut
   into fixed segments at absolute positions (128 tokens, growing only with
   `max_model_len`), and both kernels fold them in order, so the 2D and
@@ -73,6 +76,11 @@ Runtime:
   - That commit is not yet published.
 - Version from CarbonTeq tags.
 
+Upstream backports, dropped on re-target to `v0.35.0` final:
+
+- `e634a0db` (#71166), ReplaySSM fp32 precision, as `c8aa60d1`. The conflict
+  with post-rc2 ring trackers keeps rc2's ring layout.
+
 Superseded on this base and not carried:
 
 - Multi-turn prefix reuse for hybrid models (`28705a52`), replaced by upstream
@@ -85,8 +93,10 @@ Superseded on this base and not carried:
 ## Compatibility constraints
 
 - Under batch invariance, models with GDN layers end partial prefill chunks on
-  64-token boundaries (at most 63 tokens of step budget). Prefix caching with
-  GDN is not yet validated under invariance, and the fork warns at startup.
+  64-token boundaries (at most 63 tokens of step budget).
+- Invariance holds for prefix-cache hits and multi-turn reuse on Qwen3.5 with
+  Triton attention. It does not hold for DFlash batched decoding (not on dev4
+  either) or for FlashAttention 2 under full CUDA graphs; use `TRITON_ATTN`.
 - Batch-invariant split-KV scratch grows with `max_model_len`: one segment
   slot per 128 tokens, rounded up to a power of two.
 - `SM120_FA4` needs `sm120-paged-attention` and does not support sinks, ALiBi,
@@ -106,6 +116,7 @@ pytest -q \
   tests/v1/determinism/test_attention_batch_invariant_segments.py \
   tests/v1/determinism/test_rms_norm_batch_invariant.py \
   tests/v1/determinism/test_rms_norm_cuda_batch_invariant.py \
+  tests/v1/determinism/test_qwen3_5_rms_norm_batch_invariant.py \
   tests/v1/core/test_batch_invariant_prefill_split.py \
   tests/v1/core/test_kv_session_release.py \
   tests/v1/spec_decode/test_lfm2_dspark.py \
@@ -131,11 +142,17 @@ Results on an RTX 3070 Ti (SM86, 8 GB), 2026-12-07:
   on.
 - Qwen2.5-0.5B is bit-exact as well.
 
-SM120 qualification is still open:
+Results on the RTX PRO 6000 (SM120), 2026-12-07:
 
-- the RTX PRO 6000 suites;
-- `sm120-paged-attention` GPU tests with cutlass-dsl 4.8;
-- invariant throughput against the dev4 figures.
+- Triton unified attention 1656 passed; split-KV segments 34; invariant matmul
+  45; LoRA shrink invariance 18; SM120 FA4 policy 5.
+- Mamba/GDN kernels 1404 passed. The 7 failures are Mamba2-only SSD configs
+  above SM120's 101 KB shared memory and FlashInfer JIT cases without `nvcc`.
+- Real AutomationBench prompts on Qwen3.5-4B (24 episodes, 4.3k-10.6k tokens,
+  r16 LoRA, prefix caching, Triton attention): batched, prefix-cache-hit and
+  multi-turn outputs are bit-exact without DFlash.
+- `SM120_FA4` starts but hits an illegal memory access inside the
+  `sm120-paged-attention` kernel under cutlass-dsl 4.8. Open.
 
 ## Rebase procedure
 
