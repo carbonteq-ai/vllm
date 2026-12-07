@@ -42,6 +42,7 @@ from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
 )
 from vllm.v1.attention.ops.triton_unified_attention import (
     MAX_3D_QUERY_LEN,
+    batch_invariant_segment_len,
     unified_attention,
 )
 from vllm.v1.kv_cache_interface import (
@@ -91,6 +92,8 @@ class TritonAttentionMetadata:
     mm_prefix_range_tensor: torch.Tensor | None = None
     rswa_prefix_lens: torch.Tensor | None = None
     rswa_window: int | None = None
+    # Batch-invariant split-KV segment length; None outside invariant mode.
+    invariant_segment_len: int | None = None
 
 
 class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMetadata]):
@@ -160,6 +163,17 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             self.max_seqs_64_segments = (current_platform.num_compute_units() - 1) // (
                 NUM_PAR_SOFTMAX_SEGMENTS * self.num_heads_kv
             )
+        self.invariant_segment_len: int | None = None
+        if envs.VLLM_BATCH_INVARIANT:
+            # One buffer slot per fixed segment up to max_model_len. The
+            # segment count must not follow batch size, so the SM120
+            # 16/64-segment switch stays off.
+            max_model_len = model_config.max_model_len
+            self.invariant_segment_len = batch_invariant_segment_len(max_model_len)
+            self.num_par_softmax_segments = next_power_of_2(
+                cdiv(max_model_len, self.invariant_segment_len)
+            )
+            self.max_seqs_64_segments = 0
         headdim_padded = next_power_of_2(self.headdim)
         max_query_len_3d = 1
         speculative_config = vllm_config.speculative_config
@@ -260,6 +274,7 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             softmax_segm_output=self.softmax_segm_output,
             softmax_segm_max=self.softmax_segm_max,
             softmax_segm_expsum=self.softmax_segm_expsum,
+            invariant_segment_len=self.invariant_segment_len,
         )
         if self.max_seqs_64_segments > 0 and (
             self.max_seqs_64_segments < seq_lens.shape[0]
@@ -748,6 +763,7 @@ class TritonAttentionImpl(AttentionImpl):
             mm_prefix_clamp_sliding_window=getattr(
                 layer, "mm_prefix_clamp_sliding_window", False
             ),
+            invariant_segment_len=attn_metadata.invariant_segment_len,
         )
 
         return output
