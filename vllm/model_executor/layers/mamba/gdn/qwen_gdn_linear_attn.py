@@ -2105,6 +2105,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if (
             attn_metadata.num_prefills > 0
             and attn_metadata.num_decodes == 0
+            # Mixed prefill+decode steps take the unfused conv path below. Under
+            # batch invariance every prefill must take that same path, or a
+            # prompt's result depends on whether others decode in its step.
+            and not envs.VLLM_BATCH_INVARIANT
             and self.conv1d.bias is None
             and self.activation in ("silu", "swish")
             and gdn_prefill_conv_supported(
