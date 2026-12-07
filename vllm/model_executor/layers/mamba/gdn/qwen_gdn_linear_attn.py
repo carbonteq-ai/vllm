@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inference-only Qwen3-Next/Qwen3.5 model."""
 
+import dataclasses
 import functools
 import itertools
 import os
@@ -159,6 +160,14 @@ def supports_fused_mtp_decode() -> bool:
 def fused_mtp_decode_impl() -> Callable[..., torch.Tensor]:
     if current_platform.is_rocm():
         return fused_gdn_decode_post_conv_mtp_triton
+    if envs.VLLM_BATCH_INVARIANT:
+        # The CUDA op splits each value head over 1, 2 or 4 CTAs by request
+        # count, which reorders the gated norm's sum: a request alone and the
+        # same request in a batch get different bits. The Triton port keeps
+        # one tile per value head under batch invariance.
+        return functools.partial(
+            fused_gdn_decode_post_conv_mtp_triton, batch_invariant=True
+        )
     return ops.fused_gdn_decode_post_conv_mtp
 
 
@@ -2000,6 +2009,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         b: torch.Tensor,
         a: torch.Tensor,
         core_attn_out: torch.Tensor,
+        attn_metadata: GDNAttentionMetadata | None = None,
     ):
         """Core conv1d + recurrent attention (standard path).
 
@@ -2008,14 +2018,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             b: beta gating vector                   (num_tokens, num_heads)
             a: alpha gating vector                  (num_tokens, num_heads)
             core_attn_out: Pre-allocated output buffer for attention results.
+            attn_metadata: Metadata to use instead of the forward context's.
 
         """
-        forward_context = get_forward_context()
-        attn_metadata_raw = forward_context.attn_metadata
-
-        attn_metadata = None
-        if isinstance(attn_metadata_raw, dict):
-            attn_metadata = attn_metadata_raw.get(self.prefix)
+        if attn_metadata is None:
+            attn_metadata_raw = get_forward_context().attn_metadata
+            if isinstance(attn_metadata_raw, dict):
+                attn_metadata = attn_metadata_raw.get(self.prefix)
         if attn_metadata is None:
             self._warmup_prefill_kernels(mixed_qkv, 0)
             return
@@ -2965,6 +2974,74 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             activation=self.norm.activation,
         )
 
+    def _forward_core_mixed_spec_fused_norm(
+        self,
+        mixed_qkv: torch.Tensor,
+        b: torch.Tensor,
+        a: torch.Tensor,
+        output_gate: torch.Tensor,
+        core_attn_out: torch.Tensor,
+        attn_metadata: GDNAttentionMetadata,
+    ) -> None:
+        """Split a step that mixes draft verification with prefills.
+
+        Under batch invariance a verify row must get the same bits whether
+        or not another request prefills in its step. Verify-only steps use
+        the fused MTP kernel with its fused gated norm, so the verify rows
+        of a mixed step take that kernel too, and the prefill rows take the
+        path a prefill-only step takes.
+        """
+        spec_idx = attn_metadata.spec_token_indx
+        non_spec_idx = attn_metadata.non_spec_token_indx
+        assert spec_idx is not None and non_spec_idx is not None
+        num_spec_tokens = attn_metadata.num_spec_decode_tokens
+        num_non_spec_tokens = (
+            attn_metadata.num_prefill_tokens + attn_metadata.num_decode_tokens
+        )
+        out_shape = core_attn_out.shape[1:]
+
+        spec_out = core_attn_out.new_empty((num_spec_tokens, *out_shape))
+        self._forward_core_decode_spec_fused_norm(
+            mixed_qkv=mixed_qkv.index_select(0, spec_idx),
+            b=b.index_select(0, spec_idx),
+            a=a.index_select(0, spec_idx),
+            output_gate=output_gate.index_select(0, spec_idx),
+            core_attn_out=spec_out,
+            attn_metadata=dataclasses.replace(
+                attn_metadata,
+                num_prefills=0,
+                num_prefill_tokens=0,
+                num_actual_tokens=num_spec_tokens,
+            ),
+        )
+
+        # The builder already holds the prefill metadata (cu_seqlens, state
+        # indices, initial-state mask, chunks) for the non-spec rows alone.
+        non_spec_out = core_attn_out.new_empty((num_non_spec_tokens, *out_shape))
+        self._forward_core(
+            mixed_qkv=mixed_qkv.index_select(0, non_spec_idx),
+            b=b.index_select(0, non_spec_idx),
+            a=a.index_select(0, non_spec_idx),
+            core_attn_out=non_spec_out,
+            attn_metadata=dataclasses.replace(
+                attn_metadata,
+                num_spec_decodes=0,
+                num_spec_decode_tokens=0,
+                num_actual_tokens=num_non_spec_tokens,
+                spec_sequence_masks=None,
+                spec_sequence_masks_cpu=None,
+                spec_token_indx=None,
+                non_spec_token_indx=None,
+                spec_state_indices_tensor=None,
+                spec_query_start_loc=None,
+            ),
+        )
+        self._rms_norm_gated_cuda(
+            non_spec_out, output_gate.index_select(0, non_spec_idx), non_spec_out
+        )
+        core_attn_out.index_copy_(0, spec_idx, spec_out)
+        core_attn_out.index_copy_(0, non_spec_idx, non_spec_out)
+
     def _forward_core_fused_norm(
         self,
         mixed_qkv: torch.Tensor,
@@ -2990,6 +3067,18 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and attn_metadata.num_prefills == 0
         ):
             self._forward_core_decode_spec_fused_norm(
+                mixed_qkv=mixed_qkv,
+                b=b,
+                a=a,
+                output_gate=output_gate,
+                core_attn_out=core_attn_out,
+                attn_metadata=attn_metadata,
+            )
+            return
+        if envs.VLLM_BATCH_INVARIANT and self._can_use_fused_gdn_mtp_decode(
+            attn_metadata
+        ):
+            self._forward_core_mixed_spec_fused_norm(
                 mixed_qkv=mixed_qkv,
                 b=b,
                 a=a,

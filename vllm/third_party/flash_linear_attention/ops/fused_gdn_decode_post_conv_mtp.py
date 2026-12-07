@@ -149,10 +149,13 @@ def fused_gdn_decode_post_conv_mtp_triton(
     scale: float,
     norm_eps: float,
     output_gate_activation: str,
+    batch_invariant: bool = False,
 ) -> torch.Tensor:
     """Same arguments and result as `ops.fused_gdn_decode_post_conv_mtp`.
 
     `out` and `output_gate` are [tokens, HV, V]; `state` is [slots, HV, V, K].
+    With `batch_invariant`, the V tile no longer follows the request count,
+    so a row's work and its gated-norm partial sums match in any batch.
     """
     HV, V = out.shape[-2:]
     K = state.shape[-1]
@@ -182,6 +185,8 @@ def fused_gdn_decode_post_conv_mtp_triton(
     # (tuned on MI300X and MI350X).
     heads, num_cus = num_requests * HV, num_compute_units(out.device.index)
     BV = 32 if heads < num_cus else 64 if heads <= 4 * num_cus else V
+    if batch_invariant:
+        BV = V
     sum_sq = torch.empty(
         (out.shape[0], HV, V // BV), dtype=torch.float32, device=out.device
     )
