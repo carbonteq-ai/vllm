@@ -10,12 +10,10 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.kv_session_tracker import SessionBlockTracker
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheConfig,
-    KVCacheGroupSpec,
-)
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.request import Request
+
+from .utils import new_kv_cache_group
 
 BLOCK = 16
 
@@ -30,9 +28,9 @@ def _manager(num_blocks: int = 16) -> KVCacheManager:
         num_blocks=num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
+            new_kv_cache_group(
                 ["layer"],
-                FullAttentionSpec(
+                AttentionSpec(
                     block_size=BLOCK, num_kv_heads=1, head_size=1, dtype=torch.float32
                 ),
             )
