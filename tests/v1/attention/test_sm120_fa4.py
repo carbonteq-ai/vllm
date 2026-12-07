@@ -33,3 +33,12 @@ def test_fast_mode_keeps_kernel_autotuning() -> None:
         max_seqlen_q=256,
         batch_invariant=False,
     ) == (0, None)
+
+
+def test_kernel_block_sizes_accept_the_layer_cache_spec() -> None:
+    # v0.35's attention layer passes its KV-cache spec positionally.
+    from vllm.v1.attention.backend import MultipleOf
+    from vllm.v1.attention.backends.sm120_fa4 import Sm120FA4Backend
+
+    assert Sm120FA4Backend.get_supported_kernel_block_sizes(None) == [MultipleOf(16)]
+    assert Sm120FA4Backend.get_supported_kernel_block_sizes() == [MultipleOf(16)]

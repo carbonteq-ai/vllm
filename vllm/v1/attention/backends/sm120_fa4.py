@@ -70,7 +70,10 @@ class Sm120FA4Backend(AttentionBackend):
         return Sm120FA4MetadataBuilder
 
     @staticmethod
-    def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
+    def get_supported_kernel_block_sizes(
+        kv_cache_spec: KVCacheSpec | None = None,
+    ) -> list[int | MultipleOf]:
+        del kv_cache_spec
         return [MultipleOf(16)]
 
     @classmethod
