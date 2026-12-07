@@ -222,20 +222,21 @@ def test_mm_out_dtype_keeps_aten_dtype_checks():
     out = torch.empty((4, 32), dtype=torch.bfloat16, device=DEVICE_TYPE)
     with pytest.raises(RuntimeError, match="dtype of the provided out tensor"):
         torch.mm(a, b, out_dtype=torch.float32, out=out)
-def test_sm120_generic_rule_keeps_block_k_fixed():
-    # The invariance contract: M buckets may change the tile, never BLOCK_K.
+
+
+def test_sm120_rule_never_sends_a_single_row_to_cublas():
+    # cuBLAS runs one row through a GEMV kernel whose bits differ from its GEMM
+    # kernels, so M=1 must always get a Triton tile.
     from vllm.model_executor.determinism.batch_invariant_configs import (
-        _SM120_GENERIC_BLOCK_K,
         _sm120_generic_matmul_config,
     )
 
     for n in (32, 96, 896, 2048, 3840, 15360, 43008, 262144):
         for k in (256, 2048, 5376, 21504):
-            block_ks = {
-                _sm120_generic_matmul_config(m, n, k)["BLOCK_SIZE_K"]
-                for m in (1, 2, 4, 7, 16, 33, 36, 100, 144, 288, 512, 4096, 65536)
-            }
-            assert block_ks == {_SM120_GENERIC_BLOCK_K}
+            assert _sm120_generic_matmul_config(1, n, k) is not None
+            assert _sm120_generic_matmul_config(0, n, k) is not None
+            # Large prefill runs cuBLAS for every width.
+            assert _sm120_generic_matmul_config(65536, n, k) is None
 
 
 def test_sm120_table_shapes_keep_their_tuned_config(monkeypatch):
@@ -259,6 +260,17 @@ def test_sm120_table_shapes_keep_their_tuned_config(monkeypatch):
     generic = configs._get_matmul_config(4, 8192, 3840, torch.bfloat16, default)
     assert generic == configs._sm120_generic_matmul_config(4, 8192, 3840)
     assert generic["BLOCK_SIZE_M"] < 128
+
+    # Large M picks cuBLAS, for table shapes too, but only when the caller can
+    # run it; otherwise the table (or a large Triton tile) serves.
+    assert (
+        configs._get_matmul_config(
+            4096, 6144, 4096, torch.bfloat16, default, allow_cublas=True
+        )
+        is None
+    )
+    assert configs._get_matmul_config(4096, 6144, 4096, torch.bfloat16, default)
+    assert configs._get_matmul_config(4096, 8192, 3840, torch.bfloat16, default)
 
     # Other dtypes keep the caller's default.
     assert configs._get_matmul_config(4, 8192, 3840, torch.float16, default) is default
@@ -289,6 +301,31 @@ def test_sm120_generic_rule_is_batch_invariant_across_buckets(n, k):
     # Row counts straddle every decode bucket edge, including Uno c4/c32 blocks.
     for m in (2, 4, 5, 16, 17, 32, 33, 36, 64, 65, 144, 145, 288, 320):
         assert torch.equal(matmul_persistent(rows[:m], weight.t())[0], reference), m
+
+
+@skip_unsupported
+@pytest.mark.skipif(not _is_sm120(), reason="SM120 generic rule")
+@pytest.mark.usefixtures("batch_invariant_mode")
+@pytest.mark.parametrize(
+    "n,k",
+    [(64, 2560), (1152, 896), (10240, 2560), (18432, 2560), (151936, 2048)],
+    ids=["gdn-ba", "qwen0.5b-qkv", "qwen3.5-qkv", "qwen3.5-gate-up", "lm-head"],
+)
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_sm120_triton_and_cublas_cells_share_bits(n, k, with_bias):
+    # The hybrid rule switches between Triton tiles and cuBLAS as M grows. That
+    # is invariant only because every choice returns the same bits on SM120.
+    from vllm.model_executor.determinism import batch_invariant_configs as configs
+
+    torch.manual_seed(0)
+    weight = (torch.randn((n, k), device="cuda") * 0.02).to(torch.bfloat16)
+    bias = torch.randn(n, device="cuda").to(torch.bfloat16) if with_bias else None
+    rows = torch.randn((8192, k), device="cuda").to(torch.bfloat16)
+    full = matmul_persistent(rows, weight.t(), bias=bias)
+    assert configs._sm120_generic_matmul_config(8192, n, k) is None  # cuBLAS
+    for m in (1, 2, 8, 24, 64, 100, 256, 512, 1000, 4096):
+        out = matmul_persistent(rows[:m].clone(), weight.t(), bias=bias)
+        assert torch.equal(out, full[:m]), m
 
 
 @skip_unsupported

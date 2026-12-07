@@ -1296,105 +1296,103 @@ _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS: dict[
     },
 }
 
-# Shape-agnostic SM120 rule for bf16 GEMMs that the exact-shape table does not
-# cover. Cells are keyed by output width N and row count M, never by an exact
-# (N, K) pair, so an unseen model still gets a decode-sized tile. It was fitted
-# across ten models' captured shapes and validated leave-one-model-out.
+
+class _TileConfig(NamedTuple):
+    block_m: int
+    block_n: int
+    block_k: int
+    num_warps: int
+    num_stages: int
+
+
+# Shape-agnostic SM120 rule for bf16 GEMMs. Cells are keyed by output width N
+# and row count M, never by an exact (N, K) pair, so any model gets a fitted
+# choice. A cell holds a Triton tile, or None for cuBLAS(Lt).
 #
-# BLOCK_K is fixed for every cell, so moving between M buckets as concurrency
-# changes never changes the K-reduction order: the rule is batch-invariant by
-# construction. Small-N rows use narrow BLOCK_N so a decode GEMM still launches
-# enough CTAs to pull bandwidth from all SMs. Prefill cells (M > 288) are kept
-# only where no held-out model ran more than 2% slower than the upstream tile;
-# the rest keep that tile.
-_SM120_GENERIC_BLOCK_K = 64
-_SM120_GENERIC_RULE: tuple[tuple[int, tuple[tuple[int, _MatmulMConfig], ...]], ...] = (
+# On SM120 every candidate here returns the same bits: 139 Triton tiles
+# (BLOCK_K 64 and 128) and cuBLASLt under enable_batch_invariant_mode's
+# workspace limits all matched on 94 shapes from 21 models at every row count
+# from 2 to 8192 (M=1 is Triton in every row). None of them splits K, and each
+# accumulates K in order in fp32. So switching kernels as M changes keeps a
+# row's bits, and BLOCK_K need not be fixed. Small M runs Triton tiles, which
+# beat cuBLAS at decode sizes; once M x N passes about 512k, cuBLAS is faster.
+#
+# Fitted from a sweep of those 94 shapes on an RTX PRO 6000. Leave-one-model-out,
+# the rule ran each held-out model's GEMMs 1.16x faster (geometric mean over
+# M = 1..8192) than the previous N/M rule with BLOCK_K 64, worst cell 0.92x.
+_SM120_HYBRID_RULE: tuple[
+    tuple[int, tuple[tuple[int, _TileConfig | None], ...]], ...
+] = (
     (
-        512,
+        256,
         (
-            (1, _MatmulMConfig(16, 32, 4, 4)),
-            (4, _MatmulMConfig(16, 32, 4, 4)),
-            (16, _MatmulMConfig(16, 32, 4, 4)),
-            (32, _MatmulMConfig(16, 32, 4, 4)),
-            (36, _MatmulMConfig(16, 32, 4, 4)),
-            (64, _MatmulMConfig(16, 32, 4, 4)),
-            (72, _MatmulMConfig(16, 32, 4, 4)),
-            (144, _MatmulMConfig(16, 32, 4, 4)),
-            (288, _MatmulMConfig(32, 32, 4, 4)),
-            (512, _MatmulMConfig(64, 32, 8, 4)),
-            (2048, _MatmulMConfig(128, 32, 4, 5)),
-            # Upstream tile: the fitted cell regressed on a held-out model.
-            (1 << 30, _MatmulMConfig(128, 128, 8, 3)),
+            (256, _TileConfig(16, 32, 128, 4, 5)),
+            (512, _TileConfig(32, 32, 128, 4, 5)),
+            (1024, _TileConfig(32, 32, 128, 8, 5)),
+            (4096, _TileConfig(64, 32, 128, 8, 4)),
+            (1 << 30, None),
+        ),
+    ),
+    (
+        1024,
+        (
+            (1, _TileConfig(16, 32, 128, 4, 5)),
+            (8, _TileConfig(16, 32, 128, 8, 5)),
+            (32, _TileConfig(16, 32, 128, 4, 5)),
+            (128, _TileConfig(32, 32, 128, 4, 5)),
+            (256, _TileConfig(64, 32, 128, 8, 4)),
+            (1 << 30, None),
         ),
     ),
     (
         2048,
         (
-            (1, _MatmulMConfig(16, 32, 8, 5)),
-            (4, _MatmulMConfig(16, 64, 4, 5)),
-            (16, _MatmulMConfig(16, 32, 4, 5)),
-            (32, _MatmulMConfig(16, 32, 4, 5)),
-            (36, _MatmulMConfig(16, 64, 8, 5)),
-            (64, _MatmulMConfig(32, 32, 4, 5)),
-            (72, _MatmulMConfig(16, 64, 8, 5)),
-            (144, _MatmulMConfig(32, 64, 4, 5)),
-            (288, _MatmulMConfig(32, 128, 4, 5)),
-            (512, _MatmulMConfig(64, 128, 4, 4)),
-            # Upstream tile: the fitted cell regressed on a held-out model.
-            (2048, _MatmulMConfig(128, 128, 8, 3)),
-            (1 << 30, _MatmulMConfig(128, 128, 4, 3)),
+            (16, _TileConfig(16, 32, 128, 4, 5)),
+            (64, _TileConfig(16, 64, 128, 4, 4)),
+            (128, _TileConfig(32, 64, 128, 8, 4)),
+            (256, _TileConfig(64, 64, 128, 8, 3)),
+            (1 << 30, None),
+        ),
+    ),
+    (
+        4096,
+        (
+            (32, _TileConfig(16, 64, 128, 4, 4)),
+            (64, _TileConfig(32, 64, 128, 8, 4)),
+            (128, _TileConfig(64, 64, 128, 4, 3)),
+            (1 << 30, None),
         ),
     ),
     (
         8192,
         (
-            (1, _MatmulMConfig(16, 64, 8, 5)),
-            (4, _MatmulMConfig(16, 64, 8, 5)),
-            (16, _MatmulMConfig(16, 64, 4, 5)),
-            (32, _MatmulMConfig(32, 64, 4, 5)),
-            (36, _MatmulMConfig(16, 128, 8, 5)),
-            (64, _MatmulMConfig(32, 64, 4, 5)),
-            (72, _MatmulMConfig(32, 128, 8, 5)),
-            (144, _MatmulMConfig(32, 128, 4, 5)),
-            (288, _MatmulMConfig(64, 128, 4, 5)),
-            (512, _MatmulMConfig(128, 128, 4, 3)),
-            (2048, _MatmulMConfig(128, 128, 4, 3)),
-            (1 << 30, _MatmulMConfig(128, 128, 4, 3)),
+            (1, _TileConfig(16, 128, 64, 8, 5)),
+            (16, _TileConfig(16, 64, 128, 4, 4)),
+            (32, _TileConfig(16, 128, 64, 4, 5)),
+            (64, _TileConfig(64, 64, 128, 4, 3)),
+            (1 << 30, None),
         ),
     ),
     (
         32768,
         (
-            (1, _MatmulMConfig(16, 128, 8, 5)),
-            (4, _MatmulMConfig(16, 128, 8, 5)),
-            (16, _MatmulMConfig(16, 128, 4, 5)),
-            (32, _MatmulMConfig(32, 128, 8, 5)),
-            (36, _MatmulMConfig(16, 128, 8, 5)),
-            (64, _MatmulMConfig(64, 128, 4, 5)),
-            (72, _MatmulMConfig(32, 256, 8, 3)),
-            (144, _MatmulMConfig(32, 128, 4, 5)),
-            (288, _MatmulMConfig(64, 256, 4, 3)),
-            (512, _MatmulMConfig(128, 128, 4, 3)),
-            (2048, _MatmulMConfig(128, 128, 4, 3)),
-            # Upstream tile: the fitted cell regressed on a held-out model.
-            (1 << 30, _MatmulMConfig(128, 128, 8, 3)),
+            (8, _TileConfig(16, 128, 64, 8, 5)),
+            (16, _TileConfig(16, 128, 64, 4, 5)),
+            (32, _TileConfig(32, 128, 64, 4, 4)),
+            (64, _TileConfig(64, 128, 64, 8, 4)),
+            (1 << 30, None),
         ),
     ),
     (
         1 << 30,
         (
-            (1, _MatmulMConfig(16, 64, 8, 5)),
-            (4, _MatmulMConfig(16, 64, 8, 5)),
-            (16, _MatmulMConfig(16, 64, 4, 5)),
-            (32, _MatmulMConfig(32, 64, 4, 5)),
-            (36, _MatmulMConfig(16, 128, 8, 5)),
-            (64, _MatmulMConfig(64, 64, 4, 5)),
-            (72, _MatmulMConfig(32, 128, 4, 5)),
-            (144, _MatmulMConfig(64, 256, 4, 3)),
-            (288, _MatmulMConfig(64, 256, 4, 3)),
-            (512, _MatmulMConfig(128, 128, 4, 3)),
-            (2048, _MatmulMConfig(128, 128, 4, 3)),
-            (1 << 30, _MatmulMConfig(128, 128, 4, 3)),
+            (1, _TileConfig(16, 128, 64, 8, 5)),
+            (8, _TileConfig(16, 128, 128, 8, 2)),
+            (16, _TileConfig(16, 128, 128, 4, 2)),
+            (32, _TileConfig(32, 64, 128, 8, 4)),
+            (64, _TileConfig(64, 64, 128, 4, 3)),
+            (128, _TileConfig(128, 64, 64, 8, 4)),
+            (1 << 30, None),
         ),
     ),
 )
@@ -1448,26 +1446,43 @@ _BATCH_INVARIANT_MOE_DEFAULT_CONFIG: dict[str, int] = {
     "GROUP_SIZE_M": 8,
     "SPLIT_K": 1,
 }
-def _sm120_generic_matmul_config(M: int, N: int, K: int) -> dict[str, int]:
-    """bf16 SM120 config from the (N, M) rule; K does not select a cell."""
-    del K  # BLOCK_K is fixed; K only scales work per tile.
-    rows = _SM120_GENERIC_RULE[-1][1]
-    for max_n, n_rows in _SM120_GENERIC_RULE:
+# Triton tile for SM120 cells that pick cuBLAS when the caller cannot use it.
+_SM120_LARGE_M_CONFIG = {
+    "BLOCK_SIZE_M": 128,
+    "BLOCK_SIZE_N": 128,
+    "BLOCK_SIZE_K": 64,
+    "GROUP_SIZE_M": 8,
+    "num_warps": 4,
+    "num_stages": 3,
+}
+
+
+def _sm120_generic_matmul_config(M: int, N: int, K: int) -> dict[str, int] | None:
+    """bf16 SM120 choice from the (N, M) rule: a Triton config, or None for
+    cuBLAS. K does not select a cell. M below 2 always gets a Triton tile:
+    cuBLAS runs a single row through a GEMV kernel with different bits."""
+    del K
+    rows = _SM120_HYBRID_RULE[-1][1]
+    for max_n, n_rows in _SM120_HYBRID_RULE:
         if N <= max_n:  # noqa: SIM300
             rows = n_rows
             break
-    m_config = rows[-1][1]
-    for max_m, bucket_config in rows:
+    tile = rows[-1][1]
+    for max_m, cell in rows:
         if M <= max_m:  # noqa: SIM300
-            m_config = bucket_config
+            tile = cell
             break
+    if tile is None and M < 2:
+        tile = next(cell for _, cell in rows if cell is not None)
+    if tile is None:
+        return None
     return {
-        "BLOCK_SIZE_M": m_config.block_m,
-        "BLOCK_SIZE_N": m_config.block_n,
-        "BLOCK_SIZE_K": _SM120_GENERIC_BLOCK_K,
+        "BLOCK_SIZE_M": tile.block_m,
+        "BLOCK_SIZE_N": tile.block_n,
+        "BLOCK_SIZE_K": tile.block_k,
         "GROUP_SIZE_M": 8,
-        "num_warps": m_config.num_warps,
-        "num_stages": m_config.num_stages,
+        "num_warps": tile.num_warps,
+        "num_stages": tile.num_stages,
     }
 
 
@@ -1514,7 +1529,13 @@ def _get_matmul_config(
     K: int,
     dtype: torch.dtype,
     default: dict[str, int],
-) -> dict[str, int]:
+    allow_cublas: bool = False,
+) -> dict[str, int] | None:
+    """Tile config for the invariant Triton matmul, or None to run cuBLAS.
+
+    None is returned only with `allow_cublas`, on SM120, for bf16, where the
+    hybrid rule picks cuBLAS for this (N, M) cell.
+    """
     if not _TUNED_MATMUL_CONFIGS_RESOLVED:
         resolve_tuned_matmul_configs()
     if dtype != torch.bfloat16:
@@ -1523,9 +1544,13 @@ def _get_matmul_config(
     if device_configs is None:
         return default
     shape_config = device_configs.get((N, K))
+    if _TUNED_MATMUL_ARCH_FAMILY == "sm120":
+        generic = _sm120_generic_matmul_config(M, N, K)
+        if generic is None and allow_cublas:
+            return None
+        if shape_config is None:
+            return generic if generic is not None else dict(_SM120_LARGE_M_CONFIG)
     if shape_config is None:
-        if _TUNED_MATMUL_ARCH_FAMILY == "sm120":
-            return _sm120_generic_matmul_config(M, N, K)
         return default
     # Values above the tuned range reuse the largest bucket;
     # shape-wide BLOCK_K keeps this batch-invariant.

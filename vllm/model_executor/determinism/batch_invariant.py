@@ -340,6 +340,21 @@ def matmul_persistent(
             "num_warps": 4 if M <= 64 else 8,
         },
     }
+    cfg = _get_matmul_config(
+        M,
+        N,
+        K,
+        dtype,
+        configs[dtype],
+        # cuBLAS is only bit-identical to the Triton tiles under the workspace
+        # limits enable_batch_invariant_mode sets, and only on SM120, where
+        # aten::mm is left on cuBLAS (no recursion into this function).
+        allow_cublas=_batch_invariant_MODE and out_dtype in (None, dtype),
+    )
+    if cfg is None:
+        if bias is None:
+            return torch.mm(a, b, out=c)
+        return torch.addmm(bias, a, b, out=c)
     matmul_kernel_persistent[grid](
         a,
         b,
@@ -360,7 +375,7 @@ def matmul_persistent(
         B_LARGE=b.numel() > 2**31,
         C_LARGE=c.numel() > 2**31,
         HAS_BIAS=bias is not None,
-        **_get_matmul_config(M, N, K, dtype, configs[dtype]),
+        **cfg,
     )
     return c
 
