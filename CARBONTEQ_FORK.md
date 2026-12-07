@@ -56,9 +56,11 @@ Batch invariance (`VLLM_BATCH_INVARIANT=1`):
   count, so batch-invariant mode uses its Triton port with one value tile per
   head.
 - Invariant CUDA RMSNorm.
-- Qwen3.5's Gemma RMSNorm (`Qwen3_5RMSNorm`, NVIDIA model) uses vLLM's native
-  Gemma numerics instead of FlashInfer's kernels, which change a row's bits
-  with the launch's row count.
+- Qwen3.5's Gemma RMSNorm (`Qwen3_5RMSNorm`, NVIDIA model) uses the model's
+  Triton Gemma norm (one program per row, fused residual add) with a fixed warp
+  count, instead of FlashInfer's kernels, which change a row's bits with the
+  launch's row count. The default Triton launch also switches warps at 384
+  rows. The fused kernel is 3.5-7x faster than the unfused native norm.
 - Batch-invariant split-KV in the Triton unified attention kernel. KV is cut
   into fixed segments at absolute positions (128 tokens, growing only with
   `max_model_len`), and both kernels fold them in order, so the 2D and
@@ -173,9 +175,10 @@ Results on the RTX PRO 6000 (SM120), 2026-12-07:
   logprobs) on `TRITON_ATTN` and `SM120_FA4`. Before the draft-verification
   fix, DFlash batched runs differed in 24/24.
 - Rollout throughput (96 real requests, DFlash 7, r16 LoRA served at rank 64,
-  batch invariance on): `SM120_FA4` 2,621 tokens/s and `TRITON_ATTN` 2,514
-  with the hybrid matmul (2,445 and 2,398 before it); FlashAttention 2 2,277
-  before it. Non-invariant default: 2,560. Routing all verify steps through the unfused Triton
+  batch invariance on): `SM120_FA4` 2,844 tokens/s and `TRITON_ATTN` 2,649
+  with the hybrid matmul and fused norm (2,621 and 2,514 with the hybrid
+  matmul alone; 2,445 and 2,398 before both). Non-invariant default: 2,560;
+  non-invariant `SM120_FA4`: 2,690-2,890. Routing all verify steps through the unfused Triton
   GDN path instead would give 2,408 on `SM120_FA4`.
 
 ## Rebase procedure

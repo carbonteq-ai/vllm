@@ -255,16 +255,24 @@ def gemma_add_rms_norm_quant(
     return q, block_scale, y
 
 
+# One warp count for every row count under batch invariance.
+_BATCH_INVARIANT_NORM_WARPS = 16
+
+
 def gemma_add_rms_norm(
     x: torch.Tensor,
     residual: torch.Tensor | None,
     weight: torch.Tensor,
     eps: float,
+    batch_invariant: bool = False,
 ) -> torch.Tensor:
     """Gemma RMSNorm of `x (+ residual)` without quantization.
 
     The pre-SM80 fallback for flashinfer's norm kernels, whose JIT build
-    fails there. `x` is read only; `residual` is updated in place.
+    fails there, and the batch-invariant norm: one program normalizes one
+    row, so with `batch_invariant` (a warp count that no longer follows the
+    row count) a row's bits do not depend on how many rows share the launch.
+    `x` is read only; `residual` is updated in place.
     Returns the normed activation in x's dtype.
     """
     assert x.dim() == 2 and x.is_contiguous()
@@ -289,7 +297,10 @@ def gemma_add_rms_norm(
         HAS_RESIDUAL=residual is not None,
         QUANT="none",
         WRITE_Y=True,
-        num_warps=16 if M <= 384 else 4,
+        # The warp count sets the order tl.sum combines a row's partial sums.
+        num_warps=_BATCH_INVARIANT_NORM_WARPS
+        if batch_invariant
+        else (16 if M <= 384 else 4),
         launch_pdl=current_platform.is_arch_support_pdl(),
         TRIGGER_EARLY=M <= 128,
     )
