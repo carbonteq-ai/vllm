@@ -1752,6 +1752,16 @@ setup(
         # Nemotron VL image and video frame resize on the GPU (device_resize)
         "cvcuda": get_cvcuda_requirements(),
         "flashinfer": [],  # Kept for backwards compatibility
+        # SM120_FA4 attention backend (CarbonTeq). The pinned commit must be
+        # published to carbonteq-ai/sm120-paged-attention before release.
+        "sm120": [
+            (
+                "sm120-paged-attention @ "
+                "git+https://github.com/carbonteq-ai/"
+                "sm120-paged-attention.git@"
+                "001378ec05e471843259d231880df06e3906e83b"
+            )
+        ],
         "b12x": [],  # Kept for backwards compatibility
         # Optional deps for Helion kernel development
         # NOTE: When updating helion version, also update CI files:
