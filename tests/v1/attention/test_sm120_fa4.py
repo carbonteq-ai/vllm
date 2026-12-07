@@ -21,11 +21,13 @@ def test_deterministic_prefill_uses_fixed_reduction_plan() -> None:
     ) == (1, (64, 64))
 
 
-def test_deterministic_decode_keeps_decode_tile_policy() -> None:
+def test_deterministic_decode_uses_the_prefill_tile() -> None:
+    # A decode row must reduce in the same order alone (decode launch) and in
+    # a step with prefill (varlen launch).
     assert _deterministic_kernel_options(
         max_seqlen_q=1,
         batch_invariant=True,
-    ) == (1, None)
+    ) == (1, (64, 64))
 
 
 def test_fast_mode_keeps_kernel_autotuning() -> None:

@@ -41,9 +41,18 @@ def _kernel_package_available() -> bool:
 def _deterministic_kernel_options(
     *, max_seqlen_q: int, batch_invariant: bool
 ) -> tuple[int, tuple[int, int] | None]:
-    """Return the qualified SM120 reduction policy for this query shape."""
-    tile_mn = (64, 64) if batch_invariant and max_seqlen_q > 1 else None
-    return (1 if batch_invariant else 0, tile_mn)
+    """Return the SM120 reduction policy for this query shape.
+
+    Under batch invariance every step uses one KV split and the M64N64 tile.
+    A decode row in a step that also carries prefill goes through the varlen
+    prefill launch; alone it goes through the decode launch. With head size
+    256 the decode tile reduces in a different order (2.4e-4 apart), so
+    decode must use the prefill tile too.
+    """
+    del max_seqlen_q
+    if batch_invariant:
+        return 1, (64, 64)
+    return 0, None
 
 
 class Sm120FA4Backend(AttentionBackend):
@@ -299,12 +308,10 @@ class Sm120FA4Impl(AttentionImpl[Sm120FA4Metadata]):
             causal=attn_metadata.causal,
             window_size=self.window,
             num_splits=num_splits,
-            # SM120's tuned single-sequence prefill may choose a different
-            # K-reduction tile than a multi-sequence prefill. Both are
-            # numerically valid, but the different reduction order writes
-            # different historical KV states and violates vLLM's batch-
-            # invariant contract. Freeze the qualified M64N64 prefill tile;
-            # decode keeps its separately qualified fast path.
+            # SM120's tuned launches may choose different K-reduction tiles
+            # for a single sequence, many sequences and decode. All are
+            # numerically valid, but the different reduction orders break
+            # vLLM's batch-invariant contract, so freeze M64N64 everywhere.
             tile_mn=tile_mn,
         )
         return output
