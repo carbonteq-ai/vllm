@@ -37,6 +37,7 @@ from transformers import (
     Qwen3_5TextConfig,
 )
 
+from vllm import envs, ir
 from vllm.config import MultiModalConfig, VllmConfig
 from vllm.distributed import (
     get_pp_group,
@@ -216,6 +217,20 @@ class Qwen3_5RMSNorm(nn.Module):
         x: torch.Tensor,
         residual: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if envs.VLLM_BATCH_INVARIANT:
+            # FlashInfer's Gemma norms can give a row different bits depending
+            # on how many rows share the launch, so a prompt's output changed
+            # with where its prefill was split. Use vLLM's native Gemma
+            # numerics; their reduction (aten::mean.dim) is batch invariant in
+            # this mode.
+            weight = self.weight.float() + 1.0
+            if residual is None:
+                return ir.ops.rms_norm.impls["native"].impl_fn(
+                    x, weight, self.variance_epsilon
+                )
+            return ir.ops.fused_add_rms_norm.impls["native"].impl_fn(
+                x, residual, weight, self.variance_epsilon
+            )
         if not self.use_flashinfer:
             y = gemma_add_rms_norm(x, residual, self.weight, self.variance_epsilon)
             return (y, residual) if residual is not None else y
