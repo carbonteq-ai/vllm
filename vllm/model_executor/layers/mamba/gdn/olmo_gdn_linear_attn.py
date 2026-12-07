@@ -29,6 +29,10 @@ class _SeparateBAProjection(nn.ModuleDict):
 
 @PluggableLayer.register("olmo_hybrid_gated_delta_net_attention")
 class OlmoHybridGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
+    # Inherits the Qwen3.5 kernels but has not been qualified under batch
+    # invariance; refuse invariant mode until it is (CarbonTeq).
+    batch_invariance_validated = False
+
     def __init__(self, config, vllm_config: VllmConfig, prefix: str = "") -> None:
         assert getattr(config, "linear_use_gate", True), (
             "OlmoHybridGatedDeltaNet requires linear_use_gate=True"

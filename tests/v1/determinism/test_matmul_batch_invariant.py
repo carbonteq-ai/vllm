@@ -250,8 +250,10 @@ def test_sm120_table_shapes_keep_their_tuned_config(monkeypatch):
     )
     default = {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 64}
 
+    # Upstream's measured SM120 table (vLLM #57456) covers this shape and
+    # supersedes the fork's K2 entry: M=36 falls in its (64, 64) bucket.
     tuned = configs._get_matmul_config(36, 6144, 4096, torch.bfloat16, default)
-    assert (tuned["BLOCK_SIZE_M"], tuned["BLOCK_SIZE_N"]) == (16, 128)
+    assert (tuned["BLOCK_SIZE_M"], tuned["BLOCK_SIZE_N"]) == (64, 64)
 
     # An unseen model's shape gets the generic rule, not the 128-row default.
     generic = configs._get_matmul_config(4, 8192, 3840, torch.bfloat16, default)
