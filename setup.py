@@ -1759,7 +1759,7 @@ setup(
                 "sm120-paged-attention @ "
                 "git+https://github.com/carbonteq-ai/"
                 "sm120-paged-attention.git@"
-                "001378ec05e471843259d231880df06e3906e83b"
+                "a85fbcb9a333246fd29dbd25c939c26043eab0b5"
             )
         ],
         "b12x": [],  # Kept for backwards compatibility

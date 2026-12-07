@@ -85,7 +85,7 @@ Runtime:
     Markov-fed confidence head.
 - Optional `SM120_FA4` attention backend:
   - The kernel ships in the `sm120-paged-attention` package (the `sm120`
-    extra), at 0.1.1, commit `a85fbcb`: nvidia-cutlass-dsl 4.8, and head
+    extra), at 0.1.1, commit `a85fbcb` (the `sm120` extra pins it): nvidia-cutlass-dsl 4.8, and head
     size 256 no longer copies the paged KV cache to dense on every call
     (that copy faulted inside the engine on Qwen3.5).
   - That commit is not yet published.
