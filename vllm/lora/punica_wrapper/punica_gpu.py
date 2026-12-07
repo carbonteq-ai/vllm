@@ -86,7 +86,19 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         self.is_prefill = mapping.is_prefill
         self._update_base_metadata(mapping, lora_index_to_id, max_loras, vocab_size)
 
-        # TODO avoid gpu<->cpu sync here
+        # CarbonTeq: build the kernel metadata from the host-side indices that
+        # convert_mapping produced, so this step does not wait for the GPU.
+        host = self._host_lora_indices
+        token_host = host.get("token_lora_indices")
+        prompt_host = host.get("sampler_indices")
+        if token_host is not None and prompt_host is not None:
+            self.token_mapping_meta.prepare_tensors(
+                self.token_lora_indices, token_host
+            )
+            self.prompt_mapping_meta.prepare_tensors(
+                self.sampler_indices, prompt_host
+            )
+            return
         with gpu_sync_allowed():
             # Prepare cuda kernel metadata tensors
             self.token_mapping_meta.prepare_tensors(self.token_lora_indices)

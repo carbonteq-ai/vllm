@@ -5,6 +5,7 @@
 import bisect
 from dataclasses import dataclass, field
 
+import numpy as np
 import torch
 
 
@@ -104,14 +105,26 @@ class LoRAKernelMeta:
         self.no_lora_flag_cpu.fill_(False)
         self.num_active_loras_cpu.fill_(0)
 
-    def prepare_tensors(self, token_lora_mapping: torch.Tensor) -> None:
+    def prepare_tensors(
+        self,
+        token_lora_mapping: torch.Tensor,
+        host_mapping: np.ndarray | None = None,
+    ) -> None:
         """Prepare kernel metadata tensors for the current forward pass.
 
         Args:
             token_lora_mapping (torch.Tensor): Tensor containing lora indices
                 for each input token.
+            host_mapping (np.ndarray | None): The same indices on the host.
+                When given (CarbonTeq), the no-LoRA flag, active LoRA ids,
+                token counts and start locations are computed on the host and
+                copied asynchronously, so no device-to-host synchronization
+                happens and async scheduling can overlap the next step.
 
         """
+        if host_mapping is not None:
+            self._prepare_from_host(token_lora_mapping, host_mapping)
+            return
         self._reset()
 
         # Check and record no-lora case.
@@ -163,6 +176,57 @@ class LoRAKernelMeta:
         self.lora_token_start_loc[1 : 1 + lora_token_start_loc.size(0)].copy_(
             lora_token_start_loc, non_blocking=True
         )
+
+    def _prepare_from_host(
+        self, token_lora_mapping: torch.Tensor, host_mapping: np.ndarray
+    ) -> None:
+        host = np.asarray(host_mapping)
+        num_tokens = token_lora_mapping.size(0)
+        if host.shape[0] != num_tokens:
+            raise ValueError(
+                f"host LoRA mapping has {host.shape[0]} tokens, "
+                f"device mapping has {num_tokens}"
+            )
+        self._reset()
+        # torch.all over an empty mapping is True, as here.
+        no_lora = bool((host == -1).all())
+        self.no_lora_flag_cpu[0] = no_lora
+        # Copied before the no-LoRA exit, as upstream does (#66486): MoE LoRA
+        # under DP + EP reads the token mapping even when no adapter is active.
+        self.token_lora_mapping[:num_tokens].copy_(
+            token_lora_mapping, non_blocking=True
+        )
+        if no_lora:
+            return
+
+        # Sorting stays on the device; it does not synchronize.
+        _, token_indices_sorted_by_lora_ids = torch.sort(
+            token_lora_mapping, stable=True
+        )
+        self.token_indices_sorted_by_lora_ids[:num_tokens].copy_(
+            token_indices_sorted_by_lora_ids, non_blocking=True
+        )
+
+        lora_ids, counts = np.unique(host, return_counts=True)
+        k = int(lora_ids.shape[0])
+        staged = torch.from_numpy(
+            np.concatenate([lora_ids, counts, np.cumsum(counts)]).astype(np.int32)
+        )
+        if self.active_lora_ids.is_cuda:
+            staged = staged.pin_memory()
+        staged = staged.to(self.active_lora_ids.device, non_blocking=True)
+        self.active_lora_ids[:k].copy_(staged[:k], non_blocking=True)
+        self.num_tokens_per_lora[:k].copy_(staged[k : 2 * k], non_blocking=True)
+        self.lora_token_start_loc[1 : 1 + k].copy_(
+            staged[2 * k : 3 * k], non_blocking=True
+        )
+
+        num_active_loras = k
+        if self.captured_lora_counts and num_active_loras > 0:
+            idx = bisect.bisect_left(self.captured_lora_counts, num_active_loras)
+            if idx < len(self.captured_lora_counts):
+                num_active_loras = self.captured_lora_counts[idx]
+        self.num_active_loras_cpu[0] = num_active_loras
 
     def meta_args(
         self,

@@ -159,6 +159,9 @@ class PunicaWrapperBase(PunicaWrapperABC):
         self.batch_size: int = -1
         self.is_prefill = False
         self.no_lora = False
+        # Host copies of the token/prompt LoRA indices from the last
+        # convert_mapping, so kernel metadata can be built without a sync.
+        self._host_lora_indices: dict = {}
 
     def _update_base_metadata(
         self,
@@ -179,6 +182,7 @@ class PunicaWrapperBase(PunicaWrapperABC):
             max_loras,
             vocab_size,
             self.device,
+            host=self._host_lora_indices,
         )
         self._token_lora_indices[: base_indices.shape[0]].copy_(base_indices)
         self._sampler_indices[: sampler_indices.shape[0]].copy_(sampler_indices)

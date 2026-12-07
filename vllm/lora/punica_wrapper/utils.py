@@ -3,6 +3,7 @@
 
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -55,6 +56,7 @@ def convert_mapping(
     max_loras: int,
     vocab_size: int,
     device: torch.device,
+    host: dict[str, np.ndarray] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[int]]:
     """Converts LoRAMapping to index tensors.
 
@@ -64,6 +66,10 @@ def convert_mapping(
         max_loras: Maximum number of LoRAs.
         vocab_size: Model vocab size.
         device: Device the returned index tensors are created on.
+        host: Optional dict that receives the host-side copies of the token
+            and prompt LoRA indices ("token_lora_indices",
+            "sampler_indices"), so kernel metadata can be built without a
+            device-to-host synchronization.
 
     Returns:
         A tuple of tensors:
@@ -84,31 +90,38 @@ def convert_mapping(
                 embeddings_indices).
 
     """
-    index_mapping_indices: list[int] = list(mapping.index_mapping).copy()
-    embedding_indices = index_mapping_indices.copy()
-    lora_indices = index_mapping_indices.copy()
-
-    # Build a reverse lookup (LoRA id -> index) once instead of repeatedly
-    # calling list.index(), which is an O(num_loras) linear scan performed for
-    # every prompt token and every batch token on each step.
+    # Vectorized with a lookup table (CarbonTeq): the per-token Python loop
+    # was visible host time at large batched-token budgets.
+    index_mapping = np.asarray(mapping.index_mapping, dtype=np.int64)
+    prompt_ids = np.asarray(mapping.prompt_mapping, dtype=np.int64)
     lora_id_to_index = {
         lora_id: index
         for index, lora_id in enumerate(lora_index_to_id)
         if lora_id is not None
     }
 
-    prompt_mapping: list[int] = [
-        lora_id_to_index[x] if x > 0 else -1 for x in mapping.prompt_mapping
-    ]
-    lora_idx = None
-    for i in range(len(index_mapping_indices)):
-        lora_idx = (
-            lora_id_to_index[index_mapping_indices[i]]
-            if index_mapping_indices[i] > 0
-            else -1
+    def to_index(values: np.ndarray) -> np.ndarray:
+        # Map each distinct LoRA id once (KeyError for an unknown id, as
+        # before), then expand back to every token.
+        if values.size == 0:
+            return values.copy()
+        distinct, inverse = np.unique(values, return_inverse=True)
+        mapped = np.asarray(
+            [lora_id_to_index[int(v)] if v > 0 else -1 for v in distinct],
+            dtype=np.int64,
         )
-        embedding_indices[i] = lora_idx if index_mapping_indices[i] > 0 else 0
-        lora_indices[i] = lora_idx
+        return mapped[inverse.reshape(values.shape)]
+
+    lora_indices_np = to_index(index_mapping)
+    prompt_mapping_np = to_index(prompt_ids)
+    embedding_indices_np = np.where(index_mapping > 0, lora_indices_np, 0)
+    if host is not None:
+        host["token_lora_indices"] = lora_indices_np
+        host["sampler_indices"] = prompt_mapping_np
+    index_mapping_indices: list[int] = index_mapping.tolist()
+    lora_indices: list[int] = lora_indices_np.tolist()
+    embedding_indices: list[int] = embedding_indices_np.tolist()
+    prompt_mapping: list[int] = prompt_mapping_np.tolist()
 
     indices_list: list[list[int] | torch.Tensor] = [
         index_mapping_indices,
