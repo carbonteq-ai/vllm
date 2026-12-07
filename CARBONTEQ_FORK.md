@@ -42,6 +42,12 @@ Batch invariance (`VLLM_BATCH_INVARIANT=1`):
 
   Other GDN families, including Olmo hybrid GDN, which now derives from the
   Qwen layer, refuse invariant mode until validated.
+- Qwen3.5 draft verification (DFlash): a step that mixes verify rows with
+  prefills sends the verify rows through the same fused MTP kernel and gated
+  norm as a verify-only step, and the prefill rows through the prefill-only
+  path. The CUDA MTP op splits each value head over 1, 2 or 4 CTAs by request
+  count, so batch-invariant mode uses its Triton port with one value tile per
+  head.
 - Invariant CUDA RMSNorm.
 - Qwen3.5's Gemma RMSNorm (`Qwen3_5RMSNorm`, NVIDIA model) uses vLLM's native
   Gemma numerics instead of FlashInfer's kernels, which change a row's bits
@@ -72,8 +78,13 @@ Runtime:
     Markov-fed confidence head.
 - Optional `SM120_FA4` attention backend:
   - The kernel ships in the `sm120-paged-attention` package (the `sm120`
-    extra), at 0.1.1, commit `001378ec`, which accepts nvidia-cutlass-dsl 4.8.
+    extra), at 0.1.1, commit `a85fbcb`: nvidia-cutlass-dsl 4.8, and head
+    size 256 no longer copies the paged KV cache to dense on every call
+    (that copy faulted inside the engine on Qwen3.5).
   - That commit is not yet published.
+  - The backend takes the layer's cache spec in
+    `get_supported_kernel_block_sizes`, and under batch invariance decode
+    uses the M64N64 tile that mixed varlen steps use.
 - Version from CarbonTeq tags.
 
 Upstream backports, dropped on re-target to `v0.35.0` final:
@@ -94,9 +105,9 @@ Superseded on this base and not carried:
 
 - Under batch invariance, models with GDN layers end partial prefill chunks on
   64-token boundaries (at most 63 tokens of step budget).
-- Invariance holds for prefix-cache hits and multi-turn reuse on Qwen3.5 with
-  Triton attention. It does not hold for DFlash batched decoding (not on dev4
-  either) or for FlashAttention 2 under full CUDA graphs; use `TRITON_ATTN`.
+- Invariance holds for batching, prefix-cache hits and multi-turn reuse on
+  Qwen3.5 with `TRITON_ATTN` or `SM120_FA4`, with or without DFlash. It does
+  not hold for FlashAttention 2 under full CUDA graphs.
 - Batch-invariant split-KV scratch grows with `max_model_len`: one segment
   slot per 128 tokens, rounded up to a power of two.
 - `SM120_FA4` needs `sm120-paged-attention` and does not support sinks, ALiBi,
@@ -117,6 +128,7 @@ pytest -q \
   tests/v1/determinism/test_rms_norm_batch_invariant.py \
   tests/v1/determinism/test_rms_norm_cuda_batch_invariant.py \
   tests/v1/determinism/test_qwen3_5_rms_norm_batch_invariant.py \
+  tests/v1/determinism/test_gdn_mtp_batch_invariant.py \
   tests/v1/core/test_batch_invariant_prefill_split.py \
   tests/v1/core/test_kv_session_release.py \
   tests/v1/spec_decode/test_lfm2_dspark.py \
@@ -149,10 +161,14 @@ Results on the RTX PRO 6000 (SM120), 2026-12-07:
 - Mamba/GDN kernels 1404 passed. The 7 failures are Mamba2-only SSD configs
   above SM120's 101 KB shared memory and FlashInfer JIT cases without `nvcc`.
 - Real AutomationBench prompts on Qwen3.5-4B (24 episodes, 4.3k-10.6k tokens,
-  r16 LoRA, prefix caching, Triton attention): batched, prefix-cache-hit and
-  multi-turn outputs are bit-exact without DFlash.
-- `SM120_FA4` starts but hits an illegal memory access inside the
-  `sm120-paged-attention` kernel under cutlass-dsl 4.8. Open.
+  r16 LoRA, DFlash 7, prefix caching, production sampling): batched,
+  prefix-cache-hit and multi-turn outputs are bit-exact (0/24 in tokens and
+  logprobs) on `TRITON_ATTN` and `SM120_FA4`. Before the draft-verification
+  fix, DFlash batched runs differed in 24/24.
+- Rollout throughput (96 real requests, DFlash 7, r16 LoRA served at rank 64,
+  batch invariance on): `SM120_FA4` 2,445 tokens/s, `TRITON_ATTN` 2,398,
+  FlashAttention 2 2,277. Routing all verify steps through the unfused Triton
+  GDN path instead would give 2,408 on `SM120_FA4`.
 
 ## Rebase procedure
 
