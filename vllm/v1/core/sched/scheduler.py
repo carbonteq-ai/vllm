@@ -466,9 +466,10 @@ class Scheduler(SchedulerInterface):
             _GDN_INVARIANT_PREFILL_ALIGNMENT
             if envs.VLLM_BATCH_INVARIANT
             and any(
-                isinstance(group.kv_cache_spec, MambaSpec)
-                and group.kv_cache_spec.mamba_type == MambaAttentionBackendEnum.GDN_ATTN
+                isinstance(spec, MambaSpec)
+                and spec.mamba_type == MambaAttentionBackendEnum.GDN_ATTN
                 for group in kv_cache_config.kv_cache_groups
+                for spec in group.kv_cache_specs.values()
             )
             else 0
         )
