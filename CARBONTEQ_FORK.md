@@ -1,7 +1,7 @@
 # CarbonTeq vLLM fork
 
-Status: release candidate in progress for Posttrain 0.5.0 (local commits,
-not yet published).
+Status: published development release `carbonteq-v0.35.0.post1` for
+Posttrain 0.5.0.
 
 The fork carries CarbonTeq's batch-invariance work for SM120 and Qwen3.5 GDN
 models, host-side LoRA kernel metadata, session-aware prefix eviction, LFM2
@@ -12,10 +12,16 @@ vLLM v0.35 removed Model Runner V1, which Uno was built on.
 ## Upstream base
 
 - Repository: `https://github.com/vllm-project/vllm`
-- Base: tag `v0.35.0rc2`, commit `c16520179720fa8b49a6c0af2333fee21c33bafc`
+- Base: tag `v0.35.0`, commit `4cc0dd4cb95e7cbe783e2532778520cfda95b914`.
+  The delta was qualified on `v0.35.0rc2` (`c1652017`); `v0.35.0` adds only
+  three CI configuration commits, so the rebased code is byte-identical.
 - Expected origin: `git@github.com:carbonteq-ai/vllm.git`
-- Candidate branch: `codex/carbonteq-v0.35-candidate`
-- Published CarbonTeq commit: none yet. Publish before any Posttrain pin.
+- Release branch: `codex/carbonteq-v0.35.0` (rebased from
+  `codex/carbonteq-v0.35-candidate`).
+- Published CarbonTeq commit: the commit tagged `carbonteq-v0.35.0.post1`.
+- Precompiled binary wheel for direct Git installs: upstream
+  `https://wheels.vllm.ai/4cc0dd4cb95e7cbe783e2532778520cfda95b914/vllm-0.35.0-cp38-abi3-manylinux_2_28_x86_64.whl`,
+  SHA-256 `c1d271311e83a8272ef2b596f28f1145599dde26acdcc38046bb306fc762475b`.
 - Previous release: `carbonteq-v0.29.1.dev4` (`f09e4479`, upstream base
   `44dd18fe`), recorded under "Previous release" below.
 - The base requires torch 2.14.
@@ -90,13 +96,13 @@ Runtime:
     extra), at 0.1.1, commit `a85fbcb` (the `sm120` extra pins it): nvidia-cutlass-dsl 4.8, and head
     size 256 no longer copies the paged KV cache to dense on every call
     (that copy faulted inside the engine on Qwen3.5).
-  - That commit is not yet published.
+  - Published as tag `v0.1.1`.
   - The backend takes the layer's cache spec in
     `get_supported_kernel_block_sizes`, and under batch invariance decode
     uses the M64N64 tile that mixed varlen steps use.
 - Version from CarbonTeq tags.
 
-Upstream backports, dropped on re-target to `v0.35.0` final:
+Upstream backports (not in `v0.35.0`; drop when the base includes them):
 
 - `e634a0db` (#71166), ReplaySSM fp32 precision, as `c8aa60d1`. The conflict
   with post-rc2 ring trackers keeps rc2's ring layout.
@@ -193,7 +199,7 @@ Results on the RTX PRO 6000 (SM120), 2026-12-07:
 
 ## Stable-promotion gates
 
-- Publish the branch and tag; publish `sm120-paged-attention` 0.1.1.
+- Branch, tag and `sm120-paged-attention` 0.1.1 are published.
 - SM120 qualification (see above).
 - Posttrain image build and a Qwen3.5 rollout smoke with the TRL fork
   candidate.
